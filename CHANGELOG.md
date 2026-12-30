@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Optional `formats` argument in `DumpFile.create` to override per-key output
+  format specifiers.
+
+### Changed
+
+- Default floating-point format specifier in `DumpFile.create` changed to `g`
+  to match LAMMPS `dump_modify` defaults.
+
 ## [0.10.0] - 2026-08-28
 
 ### Added
