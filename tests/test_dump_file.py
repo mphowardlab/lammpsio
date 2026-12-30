@@ -1,4 +1,5 @@
 import copy
+import gzip
 
 import numpy
 import pytest
@@ -325,6 +326,152 @@ def test_faulty_dump_schema(tmp_path, schema):
     with pytest.raises(IOError):
         for snap in traj:
             pass
+
+
+def test_dump_file_default_format(tmp_path):
+    snap = lammpsio.Snapshot(2, lammpsio.Box([-5.0, -5.0, -5.0], [5.0, 5.0, 5.0]), 0)
+    snap.position = [[1.25e-8, 0.5, 123456.0], [-0.25, 0.0, 1.5]]
+    snap.velocity = [[1.0, -2.5e-7, 3.0], [0.0, 4.0, -5.0]]
+    snap.image = [[1, 0, -2], [0, 3, 4]]
+    snap.typeid = [1, 2]
+    snap.molecule = [10, 20]
+    snap.mass = [1.5, 2.25e-8]
+    snap.charge = [-0.5, 1.75e-9]
+
+    schema = {
+        "id": 0,
+        "typeid": 1,
+        "molecule": 2,
+        "mass": 3,
+        "charge": 4,
+        "position": (5, 6, 7),
+        "velocity": (8, 9, 10),
+        "image": (11, 12, 13),
+    }
+    filename = tmp_path / "default_fmt.lammpstrj"
+    lammpsio.DumpFile.create(filename, schema, snap)
+
+    lines = filename.read_text().splitlines()
+    atoms_idx = next(
+        i for i, line in enumerate(lines) if line.startswith("ITEM: ATOMS")
+    )
+    assert lines[atoms_idx + 1] == (
+        "1 1 10 1.5 -0.5 1.25e-08 0.5 123456 1 -2.5e-07 3 1 0 -2"
+    )
+    assert lines[atoms_idx + 2] == "2 2 20 2.25e-08 1.75e-09 -0.25 0 1.5 0 4 -5 0 3 4"
+
+    read_snap = next(iter(lammpsio.DumpFile(filename)))
+    assert numpy.allclose(read_snap.position, snap.position, rtol=1e-6, atol=0)
+    assert numpy.allclose(read_snap.velocity, snap.velocity, rtol=1e-6, atol=0)
+    assert numpy.allclose(read_snap.mass, snap.mass, rtol=1e-6, atol=0)
+    assert numpy.allclose(read_snap.charge, snap.charge, rtol=1e-6, atol=0)
+
+
+def test_dump_file_custom_formats(tmp_path):
+    snap = lammpsio.Snapshot(2, lammpsio.Box([-5.0, -5.0, -5.0], [5.0, 5.0, 5.0]), 0)
+    snap.position = [[0.123456789, -0.5, 1.25], [2.5, 3.125, -4.0]]
+    snap.velocity = [[0.1, 0.2, 0.3], [-0.4, -0.5, -0.6]]
+    snap.image = [[1, 2, 3], [4, 5, 6]]
+    snap.charge = [-0.5, 1.0]
+    snap.mass = [1.5, 2.0]
+
+    schema = {
+        "id": 0,
+        "charge": 1,
+        "mass": 2,
+        "position": (3, 4, 5),
+        "velocity": (6, 7, 8),
+        "image": (9, 10, 11),
+    }
+
+    # Scalar & uniform vector format overrides
+    filename = tmp_path / "custom_fmt.lammpstrj"
+    lammpsio.DumpFile.create(
+        filename,
+        schema,
+        snap,
+        formats={
+            "id": "03d",
+            "charge": "+.2f",
+            "mass": ".3f",
+            "position": ".8f",
+            "velocity": ".2e",
+        },
+    )
+    lines = filename.read_text().splitlines()
+    atoms_idx = next(
+        i for i, line in enumerate(lines) if line.startswith("ITEM: ATOMS")
+    )
+    assert lines[atoms_idx + 1] == (
+        "001 -0.50 1.500 0.12345679 -0.50000000 1.25000000 "
+        "1.00e-01 2.00e-01 3.00e-01 1 2 3"
+    )
+    read_snap = next(iter(lammpsio.DumpFile(filename)))
+    assert numpy.allclose(read_snap.position, snap.position, rtol=0, atol=1e-8)
+
+    # Per-component 3-tuple overrides for vector keys + gzip round-trip
+    filename_vec = tmp_path / "custom_vec.lammpstrj.gz"
+    lammpsio.DumpFile.create(
+        filename_vec,
+        schema,
+        snap,
+        formats={
+            "position": (".2f", ".4f", ".6f"),
+            "image": ["02d", "03d", "04d"],
+        },
+    )
+    with gzip.open(filename_vec, "rt") as fh:
+        vec_lines = fh.read().splitlines()
+    atoms_idx = next(
+        i for i, line in enumerate(vec_lines) if line.startswith("ITEM: ATOMS")
+    )
+    assert vec_lines[atoms_idx + 1] == (
+        "1 -0.5 1.5 0.12 -0.5000 1.250000 0.1 0.2 0.3 01 002 0003"
+    )
+    read_vec = next(iter(lammpsio.DumpFile(filename_vec)))
+    assert numpy.all(read_vec.image == snap.image)
+
+
+def test_dump_file_invalid_formats(tmp_path):
+    snap = lammpsio.Snapshot(1, lammpsio.Box([-5.0, -5.0, -5.0], [5.0, 5.0, 5.0]), 0)
+    schema = {"id": 0, "position": (1, 2, 3)}
+    filename = tmp_path / "invalid_fmt.lammpstrj"
+
+    with pytest.raises(ValueError, match="Unknown schema key"):
+        lammpsio.DumpFile.create(filename, schema, snap, formats={"unknown": "g"})
+    assert not filename.exists()
+
+    with pytest.raises(ValueError, match="must be a string"):
+        lammpsio.DumpFile.create(filename, schema, snap, formats={"id": ("d",)})
+    assert not filename.exists()
+
+    with pytest.raises(ValueError, match="must be a string or 3-tuple of strings"):
+        lammpsio.DumpFile.create(
+            filename, schema, snap, formats={"position": (".2f", ".4f")}
+        )
+    assert not filename.exists()
+
+    with pytest.raises(ValueError, match="must be a string or 3-tuple of strings"):
+        lammpsio.DumpFile.create(
+            filename, schema, snap, formats={"position": (".2f", 4, ".6f")}
+        )
+    assert not filename.exists()
+
+    with pytest.raises(ValueError):
+        lammpsio.DumpFile.create(
+            filename, schema, snap, formats={"position": "invalid"}
+        )
+    assert not filename.exists()
+
+    with pytest.raises(ValueError):
+        lammpsio.DumpFile.create(filename, schema, snap, formats={"position": "d"})
+    assert not filename.exists()
+
+    with pytest.raises(ValueError):
+        lammpsio.DumpFile.create(
+            filename, schema, [], formats={"position": (".2f", "bad", ".4f")}
+        )
+    assert not filename.exists()
 
 
 @pytest.mark.lammps

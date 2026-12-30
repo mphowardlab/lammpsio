@@ -1,7 +1,7 @@
 import gzip
 import os
 import pathlib
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import numpy
 
@@ -170,6 +170,7 @@ class DumpFile:
         filename: str,
         schema: Dict,
         snapshots: Union["Snapshot", List["Snapshot"]],
+        formats: Optional[Dict[str, Union[str, Tuple[str, str, str]]]] = None,
     ) -> "DumpFile":
         """Create a LAMMPS dump file.
 
@@ -181,6 +182,16 @@ class DumpFile:
             Schema for the contents of the file.
         snapshots : `Snapshot` or list
             One or more snapshots to write to the dump file.
+        formats : dict, optional
+            Mapping from schema keys to Python format specification strings
+            (e.g., ``{"position": ".8f", "velocity": ".4e"}``). Vector keys
+            (``"position"``, ``"velocity"``, ``"image"``) may map to either a
+            single format string applied to all three components or a 3-tuple
+            of format strings. Defaults to ``"d"`` for integer fields
+            (``"id"``, ``"typeid"``, ``"molecule"``, ``"image"``) and ``"g"``
+            for floating-point fields (``"position"``, ``"velocity"``,
+            ``"mass"``, ``"charge"``), matching LAMMPS ``dump_modify``
+            defaults.
 
         Returns
         -------
@@ -200,6 +211,61 @@ class DumpFile:
         .. skip: end
 
         """
+        # mapping from lammpsio to LAMMPS dump keys
+        lammps_fields = {
+            "id": "id",
+            "molecule": "mol",
+            "typeid": "type",
+            "mass": "mass",
+            "position": ("x", "y", "z"),
+            "image": ("ix", "iy", "iz"),
+            "velocity": ("vx", "vy", "vz"),
+            "charge": "q",
+        }
+        default_formats = {
+            "id": "d",
+            "typeid": "d",
+            "molecule": "d",
+            "image": "d",
+            "position": "g",
+            "velocity": "g",
+            "mass": "g",
+            "charge": "g",
+        }
+
+        integer_keys = {"id", "typeid", "molecule", "image"}
+        resolved_formats: Dict[str, Union[str, Tuple[str, str, str]]] = dict(
+            default_formats
+        )
+        if formats is not None:
+            for key, fmt_spec in formats.items():
+                if key not in default_formats:
+                    raise ValueError(f"Unknown schema key '{key}' in formats")
+                if key in ("position", "velocity", "image"):
+                    if isinstance(fmt_spec, str):
+                        specs = (fmt_spec,)
+                        resolved: Union[str, Tuple[str, str, str]] = fmt_spec
+                    elif (
+                        isinstance(fmt_spec, (tuple, list))
+                        and len(fmt_spec) == 3
+                        and all(isinstance(s, str) for s in fmt_spec)
+                    ):
+                        specs = tuple(fmt_spec)
+                        resolved = specs
+                    else:
+                        raise ValueError(
+                            f"Format for '{key}' must be a string or 3-tuple of strings"
+                        )
+                else:
+                    if not isinstance(fmt_spec, str):
+                        raise ValueError(f"Format for '{key}' must be a string")
+                    specs = (fmt_spec,)
+                    resolved = fmt_spec
+                sample: Union[int, float] = 0 if key in integer_keys else 0.0
+                for spec in specs:
+                    format(sample, spec)
+                resolved_formats[key] = resolved
+
         # map out the schema into a dump row
         # each entry is a tuple: (column, (attribute, index))
         # the index is None for scalars, otherwise it is the component of the vector
@@ -212,6 +278,20 @@ class DumpFile:
             except TypeError:
                 dump_row.append((v, (k, None)))
         dump_row.sort(key=lambda x: x[0])
+
+        schema_header = []
+        row_formats = []
+        for _, (key, key_idx) in dump_row:
+            field = lammps_fields[key]
+            if key_idx is not None:
+                field = field[key_idx]
+            schema_header.append(field)
+
+            fmt_spec = resolved_formats[key]
+            if key_idx is not None and not isinstance(fmt_spec, str):
+                fmt_spec = fmt_spec[key_idx]
+            row_formats.append(fmt_spec)
+        schema_header = " ".join(schema_header)
 
         # make snapshots iterable
         try:
@@ -249,48 +329,18 @@ class DumpFile:
                     for i in range(3):
                         f.write(f"{lo[i]:f} {hi[i]:f}\n")
 
-                # mapping from lammpsio to LAMMPS dump keys
-                lammps_fields = {
-                    "id": "id",
-                    "molecule": "mol",
-                    "typeid": "type",
-                    "mass": "mass",
-                    "position": ("x", "y", "z"),
-                    "image": ("ix", "iy", "iz"),
-                    "velocity": ("vx", "vy", "vz"),
-                    "charge": "q",
-                }
-                schema_header = []
-                for _, (key, key_idx) in dump_row:
-                    field = lammps_fields[key]
-                    if key_idx is not None:
-                        field = field[key_idx]
-                    schema_header.append(field)
-                schema_header = " ".join(schema_header)
-
                 f.write("ITEM: ATOMS " + schema_header + "\n")
                 for i in range(snap.N):
-                    line = ""
-                    for col, (key, key_idx) in dump_row:
+                    tokens = []
+                    for (_, (key, key_idx)), fmt_spec in zip(dump_row, row_formats):
                         if key == "id":
                             val = snap.id[i] if snap.has_id() else i + 1
                         else:
                             val = getattr(snap, key)[i]
                             if key_idx is not None:
                                 val = val[key_idx]
-
-                        if key in ("id", "typeid", "molecule", "image"):
-                            fmt = "{:d}"
-                        elif key in ("position", "velocity"):
-                            fmt = "{:.8f}"
-                        else:
-                            fmt = "{:f}"
-
-                        if col > 0:
-                            fmt = " " + fmt
-                        line += fmt.format(val)
-                    line = line.strip()
-                    f.write(line + "\n")
+                        tokens.append(format(val, fmt_spec))
+                    f.write(" ".join(tokens) + "\n")
 
         filename_path = pathlib.Path(filename)
         compression = cls._compression_from_suffix(filename_path.suffix)
